@@ -19,7 +19,7 @@ test('qualifying with no championship rows loads final points from the previous 
  try {
   const result=await getRaceDetails('556677',true);
   assert.equal(result.championshipMeta.clinchedDriverNumber,12);
-  assert.equal(result.results.find(d=>d.driver_number===12).champion_status.titles,1);
+  assert.equal(result.results.find(d=>d.driver_number===12).champion_status.titles,0);
   assert.equal(result._liveSeed.championshipDrivers.find(d=>d.driver_number===12).points_start,400);
   assert.equal(calls.filter(url=>url.includes('/championship_drivers?session_key=556676')).length,1);
  } finally {axios.get=original;}

@@ -20,9 +20,9 @@ const input = () => ({
  championshipDrivers: [{driver_number:12,points_start:400},{driver_number:44,points_start:350},{driver_number:6,points_start:250}],
  remainingChampionshipPoints:25
 });
-test('already clinched title appears in unfinished qualifying and includes trophy/year', () => {
+test('current champion badge excludes this season from trophy count and title years', () => {
  const r=calculateRaceView(input());
- assert.deepEqual(r.results.find(d=>d.driver_number===12).champion_status,{titles:1,years:[2026],defending:false,clinched:true});
+ assert.deepEqual(r.results.find(d=>d.driver_number===12).champion_status,{titles:0,years:[],defending:false,clinched:true});
 });
 test('missing remaining points and a catchable lead do not award a title', () => {
  for (const remaining of [null,undefined,NaN,50,100]) {
