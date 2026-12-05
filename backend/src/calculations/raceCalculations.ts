@@ -1068,4 +1068,3 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
         }
     };
 };
-

@@ -958,4 +958,3 @@ export const getWeekendTyres = async (sessionKey: number, driverNumber: number, 
     }
     return { ...reconstructTyres(runs, sessions.some((s: any) => /sprint/i.test(s.session_name))), asOf: cutoff, incomplete };
 };
-
