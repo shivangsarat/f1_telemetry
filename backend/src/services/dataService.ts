@@ -723,8 +723,8 @@ export const getRaceDetails = async (sessionKey: string, liveOverride = false) =
         () => openF1Request(`${OPENF1_BASE}/sessions?session_key=${activeSessionKey}`)
     );
     const sessionInfo = sessionInfoRes.data?.[0] || {};
-    const isRace = String(sessionInfo.session_type || sessionInfo.session_name || '').toLowerCase().includes('race')
-        || String(sessionInfo.session_type || '').toLowerCase().includes('sprint');
+    const sessionLabel = `${sessionInfo.session_name || ''} ${sessionInfo.session_type || ''}`.toLowerCase();
+    const isRace = !/qualifying|shootout|practice|testing/.test(sessionLabel) && /\brace\b|\bsprint\b/.test(sessionLabel);
 
     let meetingInfo: any = null;
     let circuitInfo: any = null;
@@ -788,10 +788,10 @@ export const getRaceDetails = async (sessionKey: string, liveOverride = false) =
             && (name === 'race' || name === 'sprint');
     });
     const raceWinPoints = sessionYear <= 2024 ? 26 : 25;
-    const remainingChampionshipPoints = futurePointSessions.reduce((total: number, session: any) => {
+    const remainingChampionshipPoints = (seasonSessionsRes.data || []).length ? futurePointSessions.reduce((total: number, session: any) => {
         const name = String(session.session_name || session.session_type || '').toLowerCase();
         return total + (name === 'sprint' ? 8 : raceWinPoints);
-    }, 0);
+    }, 0) : null;
 
     if (!availableSessions.length && sessionInfo.meeting_key) {
         const meetingSessionsRes = await getCached(
@@ -827,6 +827,24 @@ export const getRaceDetails = async (sessionKey: string, liveOverride = false) =
         getCached(`race_control_${activeSessionKey}`, ttl, () => openF1Request(`${OPENF1_BASE}/race_control?session_key=${activeSessionKey}`))
     ]);
 
+    let championshipDrivers = championshipDriversRes.data || [];
+    if (!isRace && championshipDrivers.length === 0) {
+        // Championship endpoints may only contain rows for points-paying sessions.
+        // Carry the last completed race/sprint's final points into this session.
+        const previous = (seasonSessionsRes.data || [])
+            .filter((session: any) => /^(race|sprint)$/i.test(String(session.session_name || session.session_type || ''))
+                && new Date(session.date_start).getTime() < sessionStartTime
+                && session.date_end && new Date(session.date_end).getTime() < sessionStartTime)
+            .sort((a: any, b: any) => new Date(b.date_start).getTime() - new Date(a.date_start).getTime())[0];
+        if (previous) {
+            const standings = await getCached(`championship_drivers_${previous.session_key}`, 86400000,
+                () => openF1Request(`${OPENF1_BASE}/championship_drivers?session_key=${previous.session_key}`));
+            championshipDrivers = (standings.data || [])
+                .filter((row: any) => row.points_current != null)
+                .map((row: any) => ({ ...row, points_start: row.points_current, position_start: row.position_current }));
+        }
+    }
+
     const calculated = calculateRaceView({
         sessionInfo,
         meetingInfo,
@@ -840,7 +858,7 @@ export const getRaceDetails = async (sessionKey: string, liveOverride = false) =
         pits: pitsRes.data || [],
         weather: weatherRes.data?.[weatherRes.data.length - 1] || null,
         raceControl: raceControlRes.data || [],
-        championshipDrivers: championshipDriversRes.data || [],
+        championshipDrivers,
         championshipTeams: championshipTeamsRes.data || [],
         remainingChampionshipPoints,
         scheduledTotalLaps,
@@ -862,7 +880,7 @@ export const getRaceDetails = async (sessionKey: string, liveOverride = false) =
                 laps: lapsRes.data || [],
                 stints: stintsRes.data || [],
                 pits: pitsRes.data || [],
-                championshipDrivers: championshipDriversRes.data || [],
+                championshipDrivers,
                 championshipTeams: championshipTeamsRes.data || []
             }
         } : {})
@@ -940,3 +958,4 @@ export const getWeekendTyres = async (sessionKey: number, driverNumber: number, 
     }
     return { ...reconstructTyres(runs, sessions.some((s: any) => /sprint/i.test(s.session_name))), asOf: cutoff, incomplete };
 };
+

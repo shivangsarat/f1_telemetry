@@ -14,7 +14,7 @@ export type RaceCalculationInput = {
     championshipDrivers?: any[];
     championshipTeams?: any[];
     sessionResults?: any[];
-    remainingChampionshipPoints?: number;
+    remainingChampionshipPoints?: number | null;
     sessionFinished?: boolean;
     scheduledTotalLaps?: number | null;
     isRace?: boolean;
@@ -352,8 +352,8 @@ const getChampionStatus = (name: any, sessionYear: number, clinched = false) => 
     const titleSeasons = WORLD_CHAMPION_SEASONS[normalizeDriverName(name)] || [];
     const priorTitleSeasons = titleSeasons.filter(year => year < sessionYear);
     return {
-        titles: priorTitleSeasons.length,
-        years: priorTitleSeasons,
+        titles: priorTitleSeasons.length + (clinched ? 1 : 0),
+        years: clinched ? [...priorTitleSeasons, sessionYear] : priorTitleSeasons,
         defending: titleSeasons.includes(sessionYear - 1),
         clinched
     };
@@ -585,6 +585,27 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
             ? true
             : (input.isRace ?? false);
 
+    const isQualifying = /qualifying|shootout/.test(sessionLabel);
+    // Race-control phase boundaries travel in the same snapshot as the laps.
+    // Never use wall time here: delayed clients must see the phase at that snapshot.
+    const phaseStarts = (input.raceControl || [])
+        .filter((event: any) => num(event.qualifying_phase) >= 1 && num(event.qualifying_phase) <= 3 && Number.isFinite(parseDate(event.date)))
+        .reduce((starts: Map<number, number>, event: any) => {
+            const phase = num(event.qualifying_phase);
+            starts.set(phase, Math.min(starts.get(phase) ?? Infinity, parseDate(event.date)));
+            return starts;
+        }, new Map<number, number>());
+    const qualifyingPhase = isQualifying ? Math.max(1, ...phaseStarts.keys()) : null;
+    const lapPhase = (lap: any) => {
+        const explicit = num(lap.qualifying_phase);
+        if (explicit >= 1 && explicit <= 3) return explicit;
+        const start = parseDate(lap.date_start);
+        let phase = 1;
+        for (const [candidate, boundary] of phaseStarts) {
+            if (start >= boundary) phase = Math.max(phase, candidate);
+        }
+        return phase;
+    };
     const latestPositions = latestByDriver(positions);
     const initialPositions = earliestByDriver(positions);
     const latestIntervals = latestByDriver(intervals);
@@ -731,7 +752,7 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
         s3: { time: Infinity, driver: null as any }
     };
     laps.forEach(l => {
-        if (isDeletedLap(l)) return;
+        if (isDeletedLap(l) || (isQualifying && lapPhase(l) !== qualifyingPhase)) return;
         const duration = num(l.lap_duration);
         if (duration > 0 && duration < sessionBestsRaw.lap.time) sessionBestsRaw.lap = { time: duration, driver: l.driver_number };
         const s1 = num(l.duration_sector_1), s2 = num(l.duration_sector_2), s3 = num(l.duration_sector_3);
@@ -765,19 +786,30 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
         (input.raceControl || []).some((message: any) => String(message.flag || '').toUpperCase() === 'CHEQUERED')
         || Boolean(sessionInfo.date_end && parseDate(sessionInfo.date_end) <= Date.now())
     );
-    const remainingChampionshipPoints = Number.isFinite(Number(input.remainingChampionshipPoints))
+    const remainingChampionshipPoints = input.remainingChampionshipPoints != null && Number.isFinite(Number(input.remainingChampionshipPoints))
         ? Number(input.remainingChampionshipPoints)
         : Infinity;
 
-    const projectedOrder = Object.values(projectedChampionship)
-        .sort((a: any, b: any) => num(b.pointsAfter) - num(a.pointsAfter));
+    // A title already secured before this session does not depend on a chequered
+    // flag in practice/qualifying. Use confirmed points, never a live projection.
+    const remainingKnown = input.remainingChampionshipPoints != null
+        && Number.isFinite(Number(input.remainingChampionshipPoints))
+        && Number(input.remainingChampionshipPoints) >= 0;
+    const currentSessionPoints = isRace && !sessionFinished ? (isSprintSession ? 8 : sessionYear <= 2024 ? 26 : 25) : 0;
+    const confirmedOrder = championshipDrivers
+        .filter(c => c.points_start != null && Number.isFinite(Number(c.points_start)))
+        .map(c => ({
+            driver_number: num(c.driver_number),
+            points: num(isRace && sessionFinished ? (c.points_current ?? c.points_start) : c.points_start)
+        }))
+        .sort((a, b) => b.points - a.points);
     let clinchedDriverNumber: number | null = null;
-    if (sessionFinished && projectedOrder.length > 1 && Number.isFinite(remainingChampionshipPoints)) {
-        const leader: any = projectedOrder[0];
-        const canStillBeCaught = (projectedOrder.slice(1) as any[]).some(challenger =>
-            num(challenger.pointsAfter) + remainingChampionshipPoints >= num(leader.pointsAfter)
-        );
-        if (!canStillBeCaught) clinchedDriverNumber = num(leader.driver_number, -1);
+    if (remainingKnown && confirmedOrder.length > 1) {
+        const leader = confirmedOrder[0];
+        const available = Number(input.remainingChampionshipPoints) + currentSessionPoints;
+        if (confirmedOrder.slice(1).every(challenger => challenger.points + available < leader.points)) {
+            clinchedDriverNumber = leader.driver_number;
+        }
     }
 
     type LiveBattleRef = {
@@ -794,7 +826,11 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
         const validCompletedLaps = completedLaps.filter(l => !isDeletedLap(l));
         const dPits = pits.filter(p => num(p.driver_number) === dNum).sort((a, b) => parseDate(a.date) - parseDate(b.date));
         const dStints = stints.filter(s => num(s.driver_number) === dNum).sort((a, b) => num(a.lap_start) - num(b.lap_start));
-        const bestLapData = validCompletedLaps.reduce((best, l) => !best || num(l.lap_duration) < num(best.lap_duration) ? l : best, null as any);
+        const driverQualifyingPhase = isQualifying ? Math.max(1, ...dLapsAll.map(lapPhase)) : null;
+        const classificationLaps = isQualifying
+            ? validCompletedLaps.filter(l => lapPhase(l) === driverQualifyingPhase)
+            : validCompletedLaps;
+        const bestLapData = classificationLaps.reduce((best, l) => !best || num(l.lap_duration) < num(best.lap_duration) ? l : best, null as any);
         const lastLapData = dLapsAll[dLapsAll.length - 1] || null;
         const completedLapNumber = completedLaps.length ? Math.max(...completedLaps.map(l => num(l.lap_number))) : 0;
         const startedLapNumber = dLapsAll.length ? Math.max(...dLapsAll.map(l => num(l.lap_number))) : 0;
@@ -905,6 +941,7 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
             gap_source: isRace ? row.gap_source : null,
             position: officialPosition,
             official_position: officialPosition,
+            qualifying_phase: driverQualifyingPhase,
             starting_position: startingPosition,
             pos_change: startingPosition === 99 || officialPosition === 99 ? 0 : startingPosition - officialPosition,
             status,
@@ -969,19 +1006,29 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
             }
         });
     } else {
-        results.sort((a, b) => num(a.best_lap_raw, Infinity) - num(b.best_lap_raw, Infinity));
+        // Official qualifying positions encode Q1/Q2/Q3 progression and retain
+        // eliminated drivers below those still competing, even with faster Q1 laps.
+        const officialQualifyingOrder = isQualifying && results.every(r => r.official_position > 0 && r.official_position < 99)
+            && new Set(results.map(r => r.official_position)).size === results.length;
+        results.sort((a, b) => officialQualifyingOrder
+            ? a.official_position - b.official_position
+            : (isQualifying ? num(b.qualifying_phase) - num(a.qualifying_phase) : 0)
+                || num(a.best_lap_raw, Infinity) - num(b.best_lap_raw, Infinity)
+                || a.official_position - b.official_position);
         const leader = results[0]?.best_lap_raw;
         results.forEach((r, index) => {
             r.position = index + 1;
-            if (!Number.isFinite(r.best_lap_raw)) {
-                r.gap_to_leader = 'No Time';
+            if (!Number.isFinite(r.best_lap_raw) || (isQualifying && r.qualifying_phase !== qualifyingPhase)) {
+                r.gap_to_leader = isQualifying && r.qualifying_phase !== qualifyingPhase ? `Q${r.qualifying_phase}` : 'No Time';
                 r.interval = '-';
             } else if (index === 0) {
                 r.gap_to_leader = 'Leader';
                 r.interval = 'Leader';
             } else {
-                r.gap_to_leader = `+${(r.best_lap_raw - leader).toFixed(3)}s`;
-                r.interval = `+${(r.best_lap_raw - num(results[index - 1].best_lap_raw)).toFixed(3)}s`;
+                r.gap_to_leader = Number.isFinite(leader) && results[0]?.qualifying_phase === r.qualifying_phase
+                    ? `${r.best_lap_raw < leader ? '-' : '+'}${Math.abs(r.best_lap_raw - leader).toFixed(3)}s` : '-';
+                r.interval = Number.isFinite(results[index - 1].best_lap_raw) && results[index - 1].qualifying_phase === r.qualifying_phase
+                    ? `${r.best_lap_raw < results[index - 1].best_lap_raw ? '-' : '+'}${Math.abs(r.best_lap_raw - results[index - 1].best_lap_raw).toFixed(3)}s` : '-';
             }
         });
     }
@@ -999,6 +1046,7 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
     return {
         weather: input.weather || null,
         sessionBests,
+        qualifyingPhase,
         isRace,
         maxRaceLap,
         scheduledTotalLaps: Number.isFinite(Number(input.scheduledTotalLaps)) && Number(input.scheduledTotalLaps) > 0
@@ -1020,3 +1068,4 @@ export const calculateRaceView = (input: RaceCalculationInput) => {
         }
     };
 };
+

@@ -700,6 +700,9 @@ export class LiveSessionEngine {
 
     private applyTimingMemory(calculated: any) {
         if (!Array.isArray(calculated?.results)) return calculated;
+        // Qualifying PBs reset between rounds; the pure calculation also applies
+        // deletions. Session-wide minimum memory would undo both corrections.
+        if (calculated.qualifyingPhase != null) return calculated;
 
         const rememberedResults = calculated.results.map((result: any) => this.rememberDriverTiming(result));
 
@@ -948,3 +951,4 @@ export class LiveSessionEngine {
         };
     }
 }
+
